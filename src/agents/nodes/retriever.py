@@ -1,8 +1,8 @@
 import logfire
 
 from src.agents.state import AgentState
-from src.retrieval.qdrant_service import search_enterprise_knowledge
 from src.retrieval.ranking_service import rerank_documents
+from src.retrieval.supabase_service import search_enterprise_knowledge
 
 
 def retrieve_node(state: AgentState):
@@ -13,7 +13,7 @@ def retrieve_node(state: AgentState):
     
     # Standard Retrieval Logic
     with logfire.span("🔍 Knowledge Retrieval"):
-        logfire.info(f"Searching Qdrant for: {query}")
+        logfire.info(f"Searching Supabase for: {query}")
         raw_results = search_enterprise_knowledge(query, limit=15)
         logfire.info(f"Retrieved {len(raw_results)} candidates from Vector DB")
         
@@ -27,6 +27,6 @@ def retrieve_node(state: AgentState):
     
     return {
         "documents": formatted_docs,
-        "status": f"Found technical context.",
+        "status": "Found technical context.",
         "plan": state["plan"] + ["Context Retrieved"]
     }

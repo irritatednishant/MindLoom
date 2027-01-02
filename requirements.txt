@@ -18,7 +18,7 @@ torch                        # Required by sentence-transformers
 transformers>=4.41,<5        # Avoid 5.x import hangs on macOS ARM/Python 3.12
 
 # --- VECTOR DB & RETRIEVAL ---
-qdrant-client               # Vector Database for semantic search
+supabase                    # Supabase Postgres + pgvector client for semantic search
 
 # --- LANGCHAIN & AGENTIC ORCHESTRATION ---
 langchain                   # Core LLM orchestration

@@ -1,39 +1,25 @@
+import json
 import os
 import sys
 import uuid
-import json 
+
 import logfire
 
-from qdrant_client import QdrantClient
-from qdrant_client.http import models
-
 from src.config.config import settings
-
-from src.retrieval.embeddings import embed_texts, get_embedding_dim
-
-from src.ingestion.loaders.pdf import parse_pdf     
-from src.ingestion.loaders.html import parse_html
-from src.ingestion.loaders.text import parse_text
 from src.ingestion.chunking.splitter import chunk_text
+from src.ingestion.loaders.html import parse_html
+from src.ingestion.loaders.pdf import parse_pdf
+from src.ingestion.loaders.text import parse_text
+from src.retrieval.embeddings import (
+    embed_texts,
+    get_embedding_dim,
+    get_embedding_model_type,
+)
+from src.retrieval.supabase_service import get_supabase
 
 # Local folder where parsed + chunked JSON metadata is saved
 PROCESSED_DATA_DIR = "processed_data"
-
-# Lazy Qdrant client — instantiated on first use so a missing env var
-# raises a clear error at call time, not silently at import time.
-_qdrant_client: QdrantClient | None = None
-
-def _get_qdrant() -> QdrantClient:
-    """Return (and lazily create) the shared Qdrant client."""
-    global _qdrant_client
-    if _qdrant_client is None:
-        if not settings.QDRANT_URL:
-            raise EnvironmentError("QDRANT_CLUSTER_ENDPOINT is not set in your .env file.")
-        _qdrant_client = QdrantClient(
-            url=settings.QDRANT_URL,
-            api_key=settings.QDRANT_API_KEY,
-        )
-    return _qdrant_client
+INSERT_BATCH_SIZE = 100
 
 
 def save_processed_locally(data: dict, source_type: str, filename: str) -> str:
@@ -47,7 +33,7 @@ def save_processed_locally(data: dict, source_type: str, filename: str) -> str:
 
 
 def process_file(file_path: str, filename: str, source_type: str):
-    """Parse → chunk → save locally → embed → index in Qdrant."""
+    """Parse → chunk → save locally → embed → index in Supabase."""
     with logfire.span("Processing File", file=filename, source=source_type):
         try:
             # 1. Extract text based on file extension
@@ -64,7 +50,7 @@ def process_file(file_path: str, filename: str, source_type: str):
             else:
                 logfire.warning(f"Skipping unsupported file type: {filename}")
                 return
- 
+
             if not full_text or not full_text.strip():
                 logfire.warning(f"No text extracted from {filename} — skipping.")
                 return
@@ -85,27 +71,30 @@ def process_file(file_path: str, filename: str, source_type: str):
             local_path = save_processed_locally(processed_data, source_type, base_name)
             logfire.info(f"Saved processed data → {local_path}")
 
-            # 4. Embed and index in Qdrant
+            # 4. Embed and index in Supabase (pgvector)
             with logfire.span("Vectorizing & Indexing"):
                 embeddings = embed_texts(chunks)
-                points = [
-                    models.PointStruct(
-                        id=str(uuid.uuid4()),
-                        vector=vector,
-                        payload={
-                            "text": chunk,
-                            "source": filename,
-                            "source_type": source_type,
-                        },
-                    )
+                model_type = get_embedding_model_type()
+                rows = [
+                    {
+                        "id": str(uuid.uuid4()),
+                        "content": chunk,
+                        "source": filename,
+                        "source_type": source_type,
+                        "metadata": {"embedding_model": model_type},
+                        "embedding": vector,
+                    }
                     for chunk, vector in zip(chunks, embeddings)
                 ]
 
-                _get_qdrant().upsert(
-                    collection_name=settings.QDRANT_COLLECTION,
-                    points=points,
+                supabase = get_supabase()
+                for i in range(0, len(rows), INSERT_BATCH_SIZE):
+                    batch = rows[i : i + INSERT_BATCH_SIZE]
+                    supabase.table(settings.SUPABASE_TABLE).insert(batch).execute()
+
+                logfire.info(
+                    f"Indexed {len(rows)} rows to Supabase ({model_type}) from {filename}."
                 )
-                logfire.info(f"Indexed {len(points)} points to Qdrant from {filename}.")
 
         except Exception as e:
             logfire.error(f"Failed to process {filename}: {e}")
@@ -126,34 +115,28 @@ def process_directory(dir_path: str, source_type: str):
             process_file(file_path, filename, source_type)
 
 
-def run_universal_ingestion(base_dir: str, explicit_source_type: str = None, wipe: bool = False):
+def run_universal_ingestion(
+    base_dir: str,
+    explicit_source_type: str | None = None,
+    wipe: bool = False,
+):
     """
-    Scan base_dir, map sub-folders to source types, and ingest all documents.
-    Pass --wipe to drop and recreate the Qdrant collection before ingestion.
+    Scan base_dir, map sub-folders to source types, and ingest all documents into Supabase.
+    Pass --wipe to delete existing rows from the target Supabase table before ingestion.
     """
     with logfire.span("Universal Ingestion Started", base_directory=base_dir):
+        # Probe/initialize embedding model early so active backend is logged upfront
+        dim = get_embedding_dim()
+        model_type = get_embedding_model_type()
+        logfire.info(f"Active embedding backend: {model_type} ({dim}-dim).")
 
-        # Wipe collection if requested
+        # Wipe table rows if requested
         if wipe:
-            with logfire.span("Wiping Collection"):
-                if _get_qdrant().collection_exists(settings.QDRANT_COLLECTION):
-                    _get_qdrant().delete_collection(settings.QDRANT_COLLECTION)
-                    logfire.info(f"Collection '{settings.QDRANT_COLLECTION}' deleted.")
-
-        # Recreate collection — dimension resolved at runtime after embedding model probe
-        if not _get_qdrant().collection_exists(settings.QDRANT_COLLECTION):
-            dim = get_embedding_dim()
-            _get_qdrant().create_collection(
-                collection_name=settings.QDRANT_COLLECTION,
-                vectors_config=models.VectorParams(
-                    size=dim,
-                    distance=models.Distance.COSINE,
-                ),
-            )
-            logfire.info(
-                f"Created collection '{settings.QDRANT_COLLECTION}' "
-                f"({dim}-dim, Cosine)."
-            )
+            with logfire.span("Wiping Supabase Table"):
+                get_supabase().table(settings.SUPABASE_TABLE).delete().neq(
+                    "id", "00000000-0000-0000-0000-000000000000"
+                ).execute()
+                logfire.info(f"Cleared rows in table '{settings.SUPABASE_TABLE}'.")
 
         # Route to sub-folders or treat the whole dir as one source
         subdirs = [
@@ -185,8 +168,8 @@ def run_universal_ingestion(base_dir: str, explicit_source_type: str = None, wip
 
 if __name__ == "__main__":
     # Usage:
-    #   python -m src.ingestion.processor DATA --wipe
-    #   python -m src.ingestion.processor DATA/true_data true
+    #   python -m src.ingestion.processor data --wipe
+    #   python -m src.ingestion.processor "data/odoo documentation" odoo
 
     # Configure logfire only when running this file directly, not on import
     logfire.configure(service_name="enterprise-ingestion-service")
@@ -194,7 +177,7 @@ if __name__ == "__main__":
     wipe_requested = "--wipe" in sys.argv
     clean_args = [a for a in sys.argv if a != "--wipe"]
 
-    target_dir = clean_args[1] if len(clean_args) > 1 else "DATA"
+    target_dir = clean_args[1] if len(clean_args) > 1 else "data"
     explicit_type = clean_args[2] if len(clean_args) > 2 else None
 
     if not os.path.exists(target_dir):
@@ -203,4 +186,3 @@ if __name__ == "__main__":
 
     run_universal_ingestion(target_dir, explicit_source_type=explicit_type, wipe=wipe_requested)
     logfire.info("Ingestion job completed.")
-
